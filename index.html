@@ -917,7 +917,18 @@ footer .scan-rule{max-width:300px;margin:0 auto 20px;}
 
 <div class="toast" id="toast" role="status" aria-live="assertive"></div>
 
-<script>
+<script type="module">
+/* ============================================================
+   0. SUPABASE — cloud storage for cases, real-time across every
+      doctor/patient session.
+============================================================ */
+import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+
+const SUPABASE_URL = "https://faywevdxixayaxawydov.supabase.co";
+const SUPABASE_PUBLISHABLE_KEY = "sb_publishable_VpfKwQGT6ERofBp0GNV6fw_tvlfeL9C";
+
+const supabase = createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY);
+const CASES_TABLE = "cases";
 /* ============================================================
    3. APPLICATION STATE & CONFIGURATION
 ============================================================ */
@@ -943,65 +954,125 @@ const state = {
 };
 
 /* ============================================================
-   3b. CASE STORAGE (localStorage-backed "database" of cases)
-============================================================ */
-const CASES_KEY = 'mediscan_cases_v1';
+   3b. CASE STORAGE (Supabase-backed — synced live across every
+       doctor/patient session via Realtime)
 
-function getCases() {
-  try { return JSON.parse(localStorage.getItem(CASES_KEY)) || []; }
-  catch (e) { return []; }
+   Expects a Postgres table created with:
+
+     create table cases (
+       id text primary key,
+       patient_id text,
+       status text,
+       created_at timestamptz,
+       updated_at timestamptz,
+       reviewed_at timestamptz,
+       data jsonb
+     );
+     alter publication supabase_realtime add table cases;
+
+   `data` holds the full case object (camelCase, matches the JS
+   shape below exactly); the plain columns exist so status/patient
+   lookups and ordering are cheap and indexable.
+============================================================ */
+let casesCache = [];      // live local mirror of the "cases" table
+
+async function fetchAllCases() {
+  const { data, error } = await supabase
+    .from(CASES_TABLE)
+    .select('data')
+    .order('created_at', { ascending: false });
+  if (error) {
+    console.error('Supabase read error:', error);
+    showToast('Could not load cases from the cloud database. Check your Supabase setup.', true);
+    return;
+  }
+  casesCache = (data || []).map(row => row.data);
+  renderDoctorDashboard();
+  renderPatientReports();
 }
-function setCases(cases) {
-  try { localStorage.setItem(CASES_KEY, JSON.stringify(cases)); }
-  catch (e) { showToast('Could not save the report locally (storage full or unavailable).', true); }
+
+function startCasesSync() {
+  fetchAllCases();
+  supabase
+    .channel('cases-changes')
+    .on('postgres_changes', { event: '*', schema: 'public', table: CASES_TABLE }, () => {
+      fetchAllCases();
+    })
+    .subscribe();
 }
+
+function getCases() { return casesCache; }
 function newCaseId() { return 'C' + Date.now().toString(36).toUpperCase() + Math.floor(Math.random() * 900 + 100); }
+
+function caseToRow(record) {
+  return {
+    id: record.id,
+    patient_id: record.patientId || null,
+    status: record.status,
+    created_at: record.createdAt,
+    updated_at: record.updatedAt,
+    reviewed_at: record.reviewedAt,
+    data: record
+  };
+}
 
 /** Create a new case, or update the existing PENDING case for this patient ID
  *  (so a doctor re-analyzing a patient's scan updates their queued report
- *  instead of creating a duplicate). Returns the saved case object. */
-function upsertCase(fields) {
-  const cases = getCases();
+ *  instead of creating a duplicate). Writes to Supabase and optimistically
+ *  updates the local cache; Realtime keeps every other tab in sync. */
+async function upsertCase(fields) {
   const pid = (fields.patientId || '').trim();
   let existing = null;
   if (pid) {
-    existing = cases.find(c => c.patientId.toLowerCase() === pid.toLowerCase() && c.status === 'pending');
+    existing = casesCache.find(c => c.patientId.toLowerCase() === pid.toLowerCase() && c.status === 'pending');
   }
   const now = new Date().toISOString();
 
-  if (existing) {
-    Object.assign(existing, fields, { updatedAt: now });
-    setCases(cases);
-    return existing;
+  const record = existing
+    ? Object.assign({}, existing, fields, { updatedAt: now })
+    : Object.assign({
+        id: newCaseId(),
+        status: 'pending',
+        createdAt: now,
+        updatedAt: now,
+        reviewedAt: null,
+        doctorName: '',
+        doctorNotes: ''
+      }, fields);
+
+  const { error } = await supabase.from(CASES_TABLE).upsert(caseToRow(record), { onConflict: 'id' });
+  if (error) {
+    console.error('Supabase write error:', error);
+    showToast('Could not save this report to the cloud database.', true);
+    throw error;
   }
 
-  const record = Object.assign({
-    id: newCaseId(),
-    status: 'pending',
-    createdAt: now,
-    updatedAt: now,
-    reviewedAt: null,
-    doctorName: '',
-    doctorNotes: ''
-  }, fields);
-  cases.push(record);
-  setCases(cases);
+  const idx = casesCache.findIndex(c => c.id === record.id);
+  if (idx >= 0) casesCache[idx] = record; else casesCache.unshift(record);
   return record;
 }
 
-function updateCaseById(id, fields) {
-  const cases = getCases();
-  const c = cases.find(c => c.id === id);
-  if (!c) return null;
-  Object.assign(c, fields, { updatedAt: new Date().toISOString() });
-  setCases(cases);
-  return c;
+async function updateCaseById(id, fields) {
+  const existing = casesCache.find(c => c.id === id);
+  if (!existing) return null;
+  const merged = Object.assign({}, existing, fields, { updatedAt: new Date().toISOString() });
+
+  const { error } = await supabase.from(CASES_TABLE).upsert(caseToRow(merged), { onConflict: 'id' });
+  if (error) {
+    console.error('Supabase write error:', error);
+    showToast('Could not save this change to the cloud database.', true);
+    return null;
+  }
+
+  const idx = casesCache.findIndex(c => c.id === id);
+  if (idx >= 0) casesCache[idx] = merged;
+  return merged;
 }
 
-function findCaseById(id) { return getCases().find(c => c.id === id) || null; }
+function findCaseById(id) { return casesCache.find(c => c.id === id) || null; }
 
 /** Persist the just-completed analysis (from either patient or doctor mode) as a case. */
-function persistCase(data) {
+async function persistCase(data) {
   const pd = state.lastPatientData || {};
   const fields = {
     patientId: pd.patientId || 'UNSPECIFIED',
@@ -1023,12 +1094,11 @@ function persistCase(data) {
     overlayImage: document.getElementById('gcOverlay').src,
     demo: !!data.__demo
   };
-  const saved = upsertCase(fields);
+  const saved = await upsertCase(fields);
   state.lastCaseId = saved.id;
-  renderDoctorDashboard();
-  renderPatientReports();
   return saved;
 }
+
 
 /* ============================================================
    4. UPLOAD HANDLING
@@ -1206,9 +1276,9 @@ function renderDoctorDashboard() {
 }
 
 /** Checking a case off the pending queue moves it into Past History. */
-function markReviewed(caseId, checked) {
+async function markReviewed(caseId, checked) {
   if (!checked) return; // checklist is one-directional: once treated, it lives in history
-  const updated = updateCaseById(caseId, { status: 'reviewed', reviewedAt: new Date().toISOString() });
+  const updated = await updateCaseById(caseId, { status: 'reviewed', reviewedAt: new Date().toISOString() });
   if (updated) {
     showToast(`${updated.patientName || updated.patientId} moved to Past History.`, false);
     renderDoctorDashboard();
@@ -1381,9 +1451,9 @@ async function runAnalysis() {
     clearInterval(stepTimer);
     fill.style.width = '100%';
     steps.forEach(s => s.classList.add('done'));
-    setTimeout(() => {
+    setTimeout(async () => {
       document.getElementById('scanOverlay').classList.remove('show');
-      renderResult(data);
+      await renderResult(data);
       analyzeBtn.disabled = false;
     }, 400);
   } catch (err) {
@@ -1407,7 +1477,7 @@ function handleAnalysisError(err) {
   }
 }
 
-function renderResult(data) {
+async function renderResult(data) {
   state.lastResult = data;
   const isDoctor = state.mode === 'doctor';
   const results = document.getElementById('resultsSection');
@@ -1484,7 +1554,7 @@ function renderResult(data) {
   results.classList.add('show');
   results.scrollIntoView({ behavior: 'smooth', block: 'start' });
 
-  persistCase(data);
+  await persistCase(data).catch(() => {}); // errors already surfaced via toast inside persistCase/upsertCase
 }
 
 function escapeHtml(str) {
@@ -1587,11 +1657,11 @@ function exitReportEditMode(refreshButtons = true) {
   }
 }
 
-function saveReportEdits() {
+async function saveReportEdits() {
   if (!state.reportCaseId) return;
   const recommendation = document.getElementById('repRecommendationInput').value.trim();
   const doctorName = document.getElementById('repDoctorNameInput').value.trim();
-  const updated = updateCaseById(state.reportCaseId, { recommendation, doctorName });
+  const updated = await updateCaseById(state.reportCaseId, { recommendation, doctorName });
   if (!updated) { showToast('Could not save changes — the report may have been deleted.', true); return; }
   generateReportFromCase(updated);
   exitReportEditMode();
@@ -1618,7 +1688,24 @@ function showToast(message, isError) {
 ============================================================ */
 document.addEventListener('DOMContentLoaded', () => {
   setMode('patient');
+  startCasesSync();
 });
+
+/* ============================================================
+   11. EXPOSE HANDLERS TO WINDOW
+   This script runs as a module (needed for the Supabase `import`
+   statements above), so top-level functions are module-scoped by
+   default — inline HTML attributes like onclick="setMode('doctor')"
+   only ever look up names on `window`. Re-attach every function
+   referenced from an inline handler (static markup or dynamically
+   generated row HTML) so those attributes keep working.
+============================================================ */
+Object.assign(window, {
+  setMode, scrollToUpload, handleAnalyzeClick, resetUpload, onDemoToggle,
+  showReport, renderPatientReports, markReviewed, openCaseReport,
+  enterReportEditMode, saveReportEdits
+});
+
 </script>
 </body>
 </html>
