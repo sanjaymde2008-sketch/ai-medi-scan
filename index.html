@@ -776,6 +776,7 @@ footer .scan-rule{max-width:300px;margin:0 auto 20px;}
     <div style="padding:24px 24px 0;">
       <h4>Why did the AI make this prediction?</h4>
       <p style="font-size:.88rem;color:var(--ink-soft);margin-top:6px;">Highlighted regions represent areas that influenced the model's prediction. This heatmap is an AI attention visualization and is <b>not</b> a tumor boundary or medical segmentation.</p>
+      <p id="gradcamSourceNote" class="hidden" style="font-size:.76rem;font-weight:700;color:var(--medium);margin-top:8px;letter-spacing:.02em;">⚠ SIMULATED ATTENTION MAP — no inference backend is connected. This visualization is generated in-browser for UI demonstration only and does not reflect real model activations.</p>
     </div>
     <div class="gradcam-imgs">
       <div class="gradcam-item"><div class="imgbox" style="animation-delay:.05s"><img id="gcOriginal" alt="Original MRI scan"></div><span>Original MRI</span></div>
@@ -860,6 +861,7 @@ footer .scan-rule{max-width:300px;margin:0 auto 20px;}
 
     <div class="report-section">
       <h4>Explainability</h4>
+      <p id="repGradcamSourceNote" class="hidden" style="font-size:.76rem;font-weight:700;color:var(--medium);margin:0 0 10px;letter-spacing:.02em;">⚠ SIMULATED ATTENTION MAP — generated in-browser; not real model activations.</p>
       <div class="gradcam-imgs" style="padding:0;">
         <div class="gradcam-item"><div class="imgbox" style="opacity:1;animation:none;"><img id="repGcOriginal" alt="Original MRI"></div><span>Original MRI</span></div>
         <div class="gradcam-item"><div class="imgbox" style="opacity:1;animation:none;"><img id="repGcHeatmap" alt="Grad-CAM heatmap"></div><span>Grad-CAM</span></div>
@@ -1092,6 +1094,7 @@ async function persistCase(data) {
     originalImage: state.previewDataUrl,
     heatmapImage: document.getElementById('gcHeatmap').src,
     overlayImage: document.getElementById('gcOverlay').src,
+    heatmapSynthetic: !!state.lastHeatmapSynthetic,
     demo: !!data.__demo
   };
   const saved = await upsertCase(fields);
@@ -1391,6 +1394,128 @@ function buildMockResult(previewDataUrl) {
 }
 
 /* ============================================================
+   6b. CLIENT-SIDE HEATMAP GENERATION (canvas)
+   No inference backend is wired up yet, so there is no real
+   Grad-CAM to display. Rather than leave the "AI Attention Map" /
+   "Overlay" tiles blank (or duplicating the plain MRI, as the old
+   code did), we synthesize a plausible-looking attention heatmap
+   entirely in the browser and blend it onto the uploaded scan.
+   This is presentation-only: it is NOT derived from any model
+   activation and must always be shown with the "SIMULATED"
+   badge (see gradcamSourceNote / repGradcamSourceNote) so nobody
+   mistakes it for a real finding. Swap this out once a real
+   /analyze backend returns actual gradcam_url data.
+============================================================ */
+function loadImageEl(src) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => resolve(img);
+    img.onerror = reject;
+    img.src = src;
+  });
+}
+
+// Tiny deterministic PRNG (mulberry32-ish) so the same case ID always
+// renders the same blob placement instead of jittering on every view.
+function seededRandom(seedStr) {
+  let h = 0;
+  for (let i = 0; i < seedStr.length; i++) h = (h * 31 + seedStr.charCodeAt(i)) | 0;
+  return function () {
+    h = (h * 1664525 + 1013904223) | 0;
+    return (h >>> 0) / 4294967296;
+  };
+}
+
+/** Paints 1-3 soft radial "attention" blobs (red-hot core fading through
+ *  yellow/teal to transparent) onto a canvas context using additive blending. */
+function paintAttentionBlobs(ctx, blobs, alphaMul) {
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  ctx.globalAlpha = alphaMul;
+  blobs.forEach(b => {
+    const grad = ctx.createRadialGradient(b.cx, b.cy, 0, b.cx, b.cy, b.r);
+    grad.addColorStop(0, `rgba(255,60,40,${b.strength})`);
+    grad.addColorStop(0.35, `rgba(255,180,30,${b.strength * 0.75})`);
+    grad.addColorStop(0.7, `rgba(60,200,180,${b.strength * 0.4})`);
+    grad.addColorStop(1, 'rgba(20,80,180,0)');
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.arc(b.cx, b.cy, b.r, 0, Math.PI * 2);
+    ctx.fill();
+  });
+  ctx.restore();
+}
+
+/** Builds a synthetic heatmap + an overlay-on-MRI version from the uploaded
+ *  image. Returns { heatmapUrl, overlayUrl } as PNG data URLs. */
+async function generateSyntheticHeatmap(imageDataUrl, opts) {
+  const { seed, isTumor, confidence } = opts;
+  const img = await loadImageEl(imageDataUrl);
+  const W = 512;
+  const H = Math.round(512 * ((img.naturalHeight || 1) / (img.naturalWidth || 1))) || 512;
+  const rand = seededRandom(seed || String(Date.now()));
+
+  const baseCanvas = document.createElement('canvas');
+  baseCanvas.width = W; baseCanvas.height = H;
+  baseCanvas.getContext('2d').drawImage(img, 0, 0, W, H);
+
+  // 1-2 blobs biased toward the central ~60% of the frame (roughly where
+  // brain tissue sits in a typical cropped MRI slice). Tumor predictions
+  // get a tighter, hotter blob scaled by confidence; non-tumor predictions
+  // get a broader, low-intensity map with no strong focal point.
+  const blobCount = isTumor ? (1 + Math.floor(rand() * 2)) : 1;
+  const blobs = [];
+  for (let i = 0; i < blobCount; i++) {
+    blobs.push({
+      cx: W * (0.32 + rand() * 0.36),
+      cy: H * (0.30 + rand() * 0.40),
+      r: Math.min(W, H) * (isTumor ? (0.10 + rand() * 0.09) : (0.16 + rand() * 0.08)),
+      strength: isTumor ? (0.55 + (confidence / 100) * 0.4) : (0.15 + rand() * 0.10)
+    });
+  }
+
+  const heatCanvas = document.createElement('canvas');
+  heatCanvas.width = W; heatCanvas.height = H;
+  const hctx = heatCanvas.getContext('2d');
+  hctx.fillStyle = '#0a1628';
+  hctx.fillRect(0, 0, W, H);
+  paintAttentionBlobs(hctx, blobs, 1);
+
+  const overlayCanvas = document.createElement('canvas');
+  overlayCanvas.width = W; overlayCanvas.height = H;
+  const octx = overlayCanvas.getContext('2d');
+  octx.drawImage(baseCanvas, 0, 0);
+  paintAttentionBlobs(octx, blobs, 0.65);
+
+  return {
+    heatmapUrl: heatCanvas.toDataURL('image/png'),
+    overlayUrl: overlayCanvas.toDataURL('image/png')
+  };
+}
+
+/** For a REAL backend that returns a single gradcam_url (a raw heatmap
+ *  image, not yet blended): composite it onto the original MRI ourselves
+ *  so the "Overlay" tile is genuinely distinct from the "AI Attention Map"
+ *  tile, instead of the old code's behavior of showing the same image
+ *  in both. Falls back to the caller catching a CORS/taint error if the
+ *  backend doesn't serve permissive CORS headers on the image. */
+async function compositeHeatmapOverOriginal(originalUrl, heatmapUrl) {
+  const [origImg, heatImg] = await Promise.all([loadImageEl(originalUrl), loadImageEl(heatmapUrl)]);
+  const W = origImg.naturalWidth || 512, H = origImg.naturalHeight || 512;
+  const canvas = document.createElement('canvas');
+  canvas.width = W; canvas.height = H;
+  const ctx = canvas.getContext('2d');
+  ctx.drawImage(origImg, 0, 0, W, H);
+  ctx.globalAlpha = 0.55;
+  ctx.globalCompositeOperation = 'screen';
+  ctx.drawImage(heatImg, 0, 0, W, H);
+  ctx.globalAlpha = 1;
+  ctx.globalCompositeOperation = 'source-over';
+  return canvas.toDataURL('image/png');
+}
+
+/* ============================================================
    7. RESULT RENDERING
 ============================================================ */
 function handleAnalyzeClick() {
@@ -1530,15 +1655,39 @@ async function renderResult(data) {
     probList.innerHTML = '<p style="color:var(--mist);font-size:.86rem;">No class probability data returned by the server.</p>';
   }
 
-  // Grad-CAM images — gracefully handle missing gradcam_url (e.g. demo mode)
+  // Grad-CAM images. Real backend heatmap → composite it onto the MRI
+  // ourselves (so heatmap/overlay are distinct). No backend heatmap
+  // (demo mode, or gradcam_url missing) → synthesize one client-side.
   const original = state.previewDataUrl;
   let gradcamSrc = original;
   let overlaySrc = original;
+  let isSynthetic = false;
+
   if (data.gradcam_url) {
     const full = data.gradcam_url.startsWith('http') ? data.gradcam_url : `${API_BASE_URL}${data.gradcam_url}`;
     gradcamSrc = full;
-    overlaySrc = full;
+    try {
+      overlaySrc = await compositeHeatmapOverOriginal(original, full);
+    } catch (e) {
+      overlaySrc = full; // CORS-tainted canvas or load failure — fall back to old behavior
+    }
+  } else if (original) {
+    try {
+      const synthetic = await generateSyntheticHeatmap(original, {
+        seed: (state.lastPatientData && state.lastPatientData.patientId) || String(Date.now()),
+        isTumor: data.prediction_key !== 'notumor',
+        confidence: confidence
+      });
+      gradcamSrc = synthetic.heatmapUrl;
+      overlaySrc = synthetic.overlayUrl;
+      isSynthetic = true;
+    } catch (e) {
+      // canvas generation failed — tiles just fall back to the plain MRI
+    }
   }
+
+  state.lastHeatmapSynthetic = isSynthetic;
+  document.getElementById('gradcamSourceNote').classList.toggle('hidden', !isSynthetic);
   document.getElementById('gcOriginal').src = original || '';
   document.getElementById('gcHeatmap').src = gradcamSrc || '';
   document.getElementById('gcOverlay').src = overlaySrc || '';
@@ -1598,6 +1747,7 @@ function generateReportFromCase(c) {
   document.getElementById('repGcOriginal').src = c.originalImage || '';
   document.getElementById('repGcHeatmap').src = c.heatmapImage || '';
   document.getElementById('repGcOverlay').src = c.overlayImage || '';
+  document.getElementById('repGradcamSourceNote').classList.toggle('hidden', !c.heatmapSynthetic);
 
   document.getElementById('repRecommendation').textContent = c.recommendation || '—';
   document.getElementById('repRecommendationInput').value = c.recommendation || '';
