@@ -500,7 +500,6 @@ footer .scan-rule{max-width:300px;margin:0 auto 20px;}
       <ul class="nav-links">
         <li><a href="#home" aria-current="page">Home</a></li>
         <li><a href="#analysis">MRI Analysis</a></li>
-        <li><a href="#reports" onclick="document.getElementById('reports').classList.remove('hidden');">My Reports</a></li>
         <li><a href="#help">Help</a></li>
       </ul>
     </nav>
@@ -611,10 +610,10 @@ footer .scan-rule{max-width:300px;margin:0 auto 20px;}
     <p>AI-generated case prioritization for review. These are prototype heuristic labels, not clinically validated triage rules.</p>
   </div>
   <div class="dash-stats">
-    <div class="card stat-card fade-in"><span class="n" id="statTotal">3</span><span class="l">Total Cases</span></div>
-    <div class="card stat-card high fade-in" style="animation-delay:.05s"><span class="n" id="statHigh">1</span><span class="l">High Priority</span></div>
-    <div class="card stat-card medium fade-in" style="animation-delay:.1s"><span class="n" id="statMedium">1</span><span class="l">Medium Priority</span></div>
-    <div class="card stat-card low fade-in" style="animation-delay:.15s"><span class="n" id="statLow">1</span><span class="l">Low Priority</span></div>
+    <div class="card stat-card fade-in"><span class="n" id="statTotal">0</span><span class="l">Total Cases</span></div>
+    <div class="card stat-card high fade-in" style="animation-delay:.05s"><span class="n" id="statHigh">0</span><span class="l">High Priority</span></div>
+    <div class="card stat-card medium fade-in" style="animation-delay:.1s"><span class="n" id="statMedium">0</span><span class="l">Medium Priority</span></div>
+    <div class="card stat-card low fade-in" style="animation-delay:.15s"><span class="n" id="statLow">0</span><span class="l">Low Priority</span></div>
   </div>
 
   <div class="dash-subhead">
@@ -644,27 +643,6 @@ footer .scan-rule{max-width:300px;margin:0 auto 20px;}
     </table>
   </div>
   <p class="empty-state hidden" id="historyEmpty">Checked-off cases will move here, ready to preview, print, or edit.</p>
-</section>
-
-<!-- ============================================================
-     PATIENT "MY REPORTS"
-============================================================ -->
-<section id="reports" class="hidden">
-  <div class="section-head" style="text-align:left;max-width:1180px;">
-    <h2>My Reports</h2>
-    <p>Reports are matched to the Patient ID you enter above. Look one up, or browse everything analyzed on this device.</p>
-  </div>
-  <div class="upload-wrap" style="display:flex;gap:10px;margin-bottom:20px;max-width:520px;">
-    <input id="myReportsLookup" type="text" placeholder="Enter your Patient ID…" class="field" style="flex:1;border:1.5px solid var(--border);border-radius:9px;padding:10px 12px;font-size:.92rem;">
-    <button class="btn btn-outline-cyan btn-sm" onclick="renderPatientReports()">Find</button>
-  </div>
-  <div class="table-wrap card" id="patientReportsWrap">
-    <table class="cases">
-      <thead><tr><th>Patient</th><th>Prediction</th><th>Priority</th><th>Date</th><th>Status</th><th>Actions</th></tr></thead>
-      <tbody id="patientReportsBody"></tbody>
-    </table>
-  </div>
-  <p class="empty-state hidden" id="patientReportsEmpty">No reports found yet. Analyze an MRI above to create one.</p>
 </section>
 
 <!-- ============================================================
@@ -948,10 +926,11 @@ const SUPABASE_PUBLISHABLE_KEY = "sb_publishable_VpfKwQGT6ERofBp0GNV6fw_tvlfeL9C
 
 const supabase = createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY);
 const CASES_TABLE = "cases";
+
 /* ============================================================
-   3. APPLICATION STATE & CONFIGURATION
+   1. APPLICATION STATE & CONFIGURATION
 ============================================================ */
-const API_BASE_URL = "http://localhost:8000"; // <-- change this single constant to point at your FastAPI backend
+const API_BASE_URL = "http://localhost:8000";
 
 const DISPLAY_TO_KEY = {
   "Glioma Tumor": "glioma",
@@ -961,54 +940,27 @@ const DISPLAY_TO_KEY = {
 };
 
 const state = {
-  mode: 'patient',           // 'patient' | 'doctor'
+  mode: 'patient',
   demoMode: false,
   selectedFile: null,
   previewDataUrl: null,
   lastResult: null,
   lastPatientData: {},
-  lastCaseId: null,          // id of the case most recently created/updated by an analysis
-  reportCaseId: null,        // id of the case currently shown in the report section
-  reportEditing: false
+  lastCaseId: null,
+  reportCaseId: null,
+  reportEditing: false,
+  lastHeatmapSynthetic: false
 };
 
 /* ============================================================
-   3b. CASE STORAGE (Supabase-backed — synced live across every
-       doctor/patient session via Realtime)
-
-   Expects a Postgres table created with:
-
-     create table cases (
-       id text primary key,
-       patient_id text,
-       status text,
-       created_at timestamptz,
-       updated_at timestamptz,
-       reviewed_at timestamptz,
-       data jsonb
-     );
-     alter publication supabase_realtime add table cases;
-
-   `data` holds the full case object (camelCase, matches the JS
-   shape below exactly); the plain columns exist so status/patient
-   lookups and ordering are cheap and indexable.
+   2. CASE STORAGE (Supabase-backed — synced live across every
+      doctor/patient session via Realtime)
 ============================================================ */
-let casesCache = [];      // live local mirror of the "cases" table
-
-async function fetchAllCases() {
-  const { data, error } = await supabase
-    .from(CASES_TABLE)
-    .select('data')
-    .order('created_at', { ascending: false });
-  if (error) {
-    console.error('Supabase read error:', error);
-    showToast('Could not load cases from the cloud database. Check your Supabase setup.', true);
-    return;
-  }
-  casesCache = (data || []).map(row => row.data);
-  renderDoctorDashboard();
-  renderPatientReports();
-}
+let casesCache = [];
+let realtimeChannel = null;
+let reconnectAttempt = 0;
+let reconnectTimer = null;
+let isSubscribed = false;
 
 function setSyncStatus(mode, label) {
   const el = document.getElementById('syncStatus');
@@ -1024,45 +976,75 @@ function setSyncStatus(mode, label) {
   labelEl.textContent = label;
 }
 
-let realtimeChannel = null;
-let reconnectAttempt = 0;
-let reconnectTimer = null;
+function scheduleReconnect() {
+  clearTimeout(reconnectTimer);
+  reconnectAttempt++;
+  const delayMs = Math.min(30000, 2000 * Math.pow(2, reconnectAttempt - 1));
+  console.log('🔄 Reconnecting to Supabase in ' + delayMs + 'ms...');
+  reconnectTimer = setTimeout(startCasesSync, delayMs);
+}
 
 function startCasesSync() {
-  fetchAllCases();
-
   if (realtimeChannel) {
     supabase.removeChannel(realtimeChannel);
     realtimeChannel = null;
   }
   clearTimeout(reconnectTimer);
+  isSubscribed = false;
   setSyncStatus('connecting', 'Connecting…');
 
+  fetchAllCases();
+
   realtimeChannel = supabase
-    .channel('cases-changes-' + Date.now()) // unique name avoids stale-channel reuse on reconnect
-    .on('postgres_changes', { event: '*', schema: 'public', table: CASES_TABLE }, () => {
-      fetchAllCases();
-    })
+    .channel('cases-changes')
+    .on(
+      'postgres_changes',
+      {
+        event: '*',
+        schema: 'public',
+        table: CASES_TABLE
+      },
+      (payload) => {
+        console.log('🔄 Realtime update received:', payload);
+        fetchAllCases();
+      }
+    )
     .subscribe((status, err) => {
       if (status === 'SUBSCRIBED') {
+        isSubscribed = true;
         reconnectAttempt = 0;
         setSyncStatus('live', 'Live');
+        console.log('✅ Supabase Realtime connected');
       } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
-        console.error('Supabase Realtime subscription problem:', status, err);
+        console.error('❌ Supabase Realtime error:', status, err);
+        isSubscribed = false;
         setSyncStatus('offline', 'Offline — click to retry');
         scheduleReconnect();
       }
     });
 }
 
-function scheduleReconnect() {
-  clearTimeout(reconnectTimer);
-  reconnectAttempt++;
-  const delayMs = Math.min(30000, 1000 * Math.pow(2, reconnectAttempt)); // capped exponential backoff
-  reconnectTimer = setTimeout(startCasesSync, delayMs);
-}
+async function fetchAllCases() {
+  try {
+    const { data, error } = await supabase
+      .from(CASES_TABLE)
+      .select('data')
+      .order('created_at', { ascending: false });
 
-window.addEventListener('online', () => { reconnectAttempt = 0; startCasesSync(); });
+    if (error) {
+      console.error('Supabase read error:', error);
+      showToast('Could not load cases from the cloud database.', true);
+      return;
+    }
+
+    casesCache = (data || []).map(row => row.data);
+    console.log('📦 Loaded ' + casesCache.length + ' cases from Supabase');
+
+    renderDoctorDashboard();
+  } catch (err) {
+    console.error('Fetch error:', err);
+  }
+}
 
 function getCases() { return casesCache; }
 function newCaseId() { return 'C' + Date.now().toString(36).toUpperCase() + Math.floor(Math.random() * 900 + 100); }
@@ -1079,15 +1061,11 @@ function caseToRow(record) {
   };
 }
 
-/** Create a new case, or update the existing PENDING case for this patient ID
- *  (so a doctor re-analyzing a patient's scan updates their queued report
- *  instead of creating a duplicate). Writes to Supabase and optimistically
- *  updates the local cache; Realtime keeps every other tab in sync. */
 async function upsertCase(fields) {
   const pid = (fields.patientId || '').trim();
   let existing = null;
   if (pid) {
-    existing = casesCache.find(c => c.patientId.toLowerCase() === pid.toLowerCase() && c.status === 'pending');
+    existing = casesCache.find(c => c.patientId && c.patientId.toLowerCase() === pid.toLowerCase() && c.status === 'pending');
   }
   const now = new Date().toISOString();
 
@@ -1111,7 +1089,9 @@ async function upsertCase(fields) {
   }
 
   const idx = casesCache.findIndex(c => c.id === record.id);
-  if (idx >= 0) casesCache[idx] = record; else casesCache.unshift(record);
+  if (idx >= 0) casesCache[idx] = record;
+  else casesCache.unshift(record);
+
   return record;
 }
 
@@ -1134,7 +1114,6 @@ async function updateCaseById(id, fields) {
 
 function findCaseById(id) { return casesCache.find(c => c.id === id) || null; }
 
-/** Persist the just-completed analysis (from either patient or doctor mode) as a case. */
 async function persistCase(data) {
   const pd = state.lastPatientData || {};
   const fields = {
@@ -1163,13 +1142,12 @@ async function persistCase(data) {
   return saved;
 }
 
-
 /* ============================================================
-   4. UPLOAD HANDLING
+   3. UPLOAD HANDLING
 ============================================================ */
 const dropzone = document.getElementById('dropzone');
 const fileInput = document.getElementById('fileInput');
-const MAX_BYTES = 10 * 1024 * 1024; // 10MB recommended max
+const MAX_BYTES = 10 * 1024 * 1024;
 const ACCEPTED = ['image/jpeg', 'image/png'];
 
 ['dragenter', 'dragover'].forEach(evt => {
@@ -1201,7 +1179,7 @@ function handleFileSelected(file) {
     state.previewDataUrl = e.target.result;
     document.getElementById('previewImg').src = state.previewDataUrl;
     document.getElementById('previewName').textContent = file.name;
-    document.getElementById('previewMeta').textContent = `${(file.size / 1024).toFixed(0)} KB · ${file.type}`;
+    document.getElementById('previewMeta').textContent = (file.size / 1024).toFixed(0) + ' KB · ' + file.type;
     document.getElementById('previewCard').classList.add('show');
     document.getElementById('previewCard').scrollIntoView({ behavior: 'smooth', block: 'center' });
   };
@@ -1228,7 +1206,7 @@ function onDemoToggle() {
 }
 
 /* ============================================================
-   5. MODE SWITCHING (Patient / Doctor)
+   4. MODE SWITCHING (Patient / Doctor)
 ============================================================ */
 function setMode(mode) {
   state.mode = mode;
@@ -1256,19 +1234,19 @@ function setMode(mode) {
   document.getElementById('patientNameLabel').textContent = isDoctor ? 'Patient Full Name' : 'Your Full Name';
   document.getElementById('clinicalNotesField').classList.toggle('full', true);
 
-  if (isDoctor) renderDoctorDashboard(); else renderPatientReports();
+  if (isDoctor) renderDoctorDashboard();
 }
 
 /* ============================================================
-   5b. DOCTOR DASHBOARD — pending checklist + past history
+   5. DOCTOR DASHBOARD — pending checklist + past history
 ============================================================ */
 function priorityPill(c) {
   const p = (c.priority || 'MEDIUM').toUpperCase();
   const cls = ['HIGH', 'MEDIUM', 'LOW'].includes(p) ? p : 'MEDIUM';
-  return `<span class="pill priority-${cls}">${c.priorityEmoji || ''} ${cls}</span>`;
+  return '<span class="pill priority-' + cls + '">' + (c.priorityEmoji || '') + ' ' + cls + '</span>';
 }
 function nameCell(c) {
-  return `<div class="name-cell"><b>${escapeHtml(c.patientName || 'Unnamed patient')}</b><span>${escapeHtml(c.patientId || '—')}</span></div>`;
+  return '<div class="name-cell"><b>' + escapeHtml(c.patientName || 'Unnamed patient') + '</b><span>' + escapeHtml(c.patientId || '—') + '</span></div>';
 }
 function fmtDate(iso) { return iso ? new Date(iso).toLocaleDateString() : '—'; }
 
@@ -1282,8 +1260,8 @@ function renderDoctorDashboard() {
   document.getElementById('statMedium').textContent = pending.filter(c => c.priority === 'MEDIUM').length;
   document.getElementById('statLow').textContent = pending.filter(c => c.priority === 'LOW').length;
 
-  document.getElementById('pendingCountChip').textContent = `${pending.length} case${pending.length === 1 ? '' : 's'}`;
-  document.getElementById('historyCountChip').textContent = `${history.length} case${history.length === 1 ? '' : 's'}`;
+  document.getElementById('pendingCountChip').textContent = pending.length + ' case' + (pending.length === 1 ? '' : 's');
+  document.getElementById('historyCountChip').textContent = history.length + ' case' + (history.length === 1 ? '' : 's');
 
   const pendingBody = document.getElementById('pendingTableBody');
   pendingBody.innerHTML = '';
@@ -1339,51 +1317,13 @@ function renderDoctorDashboard() {
   });
 }
 
-/** Checking a case off the pending queue moves it into Past History. */
 async function markReviewed(caseId, checked) {
-  if (!checked) return; // checklist is one-directional: once treated, it lives in history
+  if (!checked) return;
   const updated = await updateCaseById(caseId, { status: 'reviewed', reviewedAt: new Date().toISOString() });
   if (updated) {
-    showToast(`${updated.patientName || updated.patientId} moved to Past History.`, false);
+    showToast((updated.patientName || updated.patientId) + ' moved to Past History.', false);
     renderDoctorDashboard();
-    renderPatientReports();
   }
-}
-
-/* ============================================================
-   5c. PATIENT "MY REPORTS"
-============================================================ */
-function renderPatientReports() {
-  const lookupEl = document.getElementById('myReportsLookup');
-  const currentIdField = document.getElementById('patientId');
-  const lookup = (lookupEl.value.trim()) || (currentIdField ? currentIdField.value.trim() : '');
-  let cases = getCases().sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
-  if (lookup) cases = cases.filter(c => c.patientId.toLowerCase() === lookup.toLowerCase());
-
-  const body = document.getElementById('patientReportsBody');
-  body.innerHTML = '';
-  document.getElementById('patientReportsWrap').classList.toggle('hidden', cases.length === 0);
-  document.getElementById('patientReportsEmpty').classList.toggle('hidden', cases.length !== 0);
-
-  cases.forEach(c => {
-    const tr = document.createElement('tr');
-    const statusHtml = c.status === 'reviewed'
-      ? `<span class="status-pill"><span class="status-dot" style="background:var(--low);"></span>Reviewed</span>`
-      : `<span class="status-pill"><span class="status-dot" style="background:var(--medium);"></span>Pending review</span>`;
-    tr.innerHTML = `
-      <td>${nameCell(c)}</td>
-      <td>${escapeHtml(c.prediction || '—')}</td>
-      <td>${priorityPill(c)}</td>
-      <td>${fmtDate(c.createdAt)}</td>
-      <td>${statusHtml}</td>
-      <td>
-        <div class="row-actions">
-          <button class="icon-btn" onclick="openCaseReport('${c.id}')">Preview</button>
-          <button class="icon-btn" onclick="openCaseReport('${c.id}', {print:true})">Print</button>
-        </div>
-      </td>`;
-    body.appendChild(tr);
-  });
 }
 
 /* ============================================================
@@ -1401,7 +1341,7 @@ async function analyzeMRI(file, patientData) {
 
   let response;
   try {
-    response = await fetch(`${API_BASE_URL}/analyze`, { method: 'POST', body: formData });
+    response = await fetch(API_BASE_URL + '/analyze', { method: 'POST', body: formData });
   } catch (networkErr) {
     throw new Error('NETWORK');
   }
@@ -1448,24 +1388,14 @@ function buildMockResult(previewDataUrl) {
     priority_emoji: emoji,
     class_probabilities: class_probabilities,
     recommendation: priority === 'HIGH' ? "Prioritize for specialist review." : priority === 'MEDIUM' ? "Consider specialist review." : "Routine review.",
-    gradcam_url: null, // demo mode has no real Grad-CAM; frontend uses the original preview
+    gradcam_url: null,
     disclaimer: "AI-generated decision support only. Not a diagnosis. Final interpretation must be made by a qualified medical professional.",
     __demo: true
   };
 }
 
 /* ============================================================
-   6b. CLIENT-SIDE HEATMAP GENERATION (canvas)
-   No inference backend is wired up yet, so there is no real
-   Grad-CAM to display. Rather than leave the "AI Attention Map" /
-   "Overlay" tiles blank (or duplicating the plain MRI, as the old
-   code did), we synthesize a plausible-looking attention heatmap
-   entirely in the browser and blend it onto the uploaded scan.
-   This is presentation-only: it is NOT derived from any model
-   activation and must always be shown with the "SIMULATED"
-   badge (see gradcamSourceNote / repGradcamSourceNote) so nobody
-   mistakes it for a real finding. Swap this out once a real
-   /analyze backend returns actual gradcam_url data.
+   7. CLIENT-SIDE HEATMAP GENERATION
 ============================================================ */
 function loadImageEl(src) {
   return new Promise((resolve, reject) => {
@@ -1477,8 +1407,6 @@ function loadImageEl(src) {
   });
 }
 
-// Tiny deterministic PRNG (mulberry32-ish) so the same case ID always
-// renders the same blob placement instead of jittering on every view.
 function seededRandom(seedStr) {
   let h = 0;
   for (let i = 0; i < seedStr.length; i++) h = (h * 31 + seedStr.charCodeAt(i)) | 0;
@@ -1488,17 +1416,15 @@ function seededRandom(seedStr) {
   };
 }
 
-/** Paints 1-3 soft radial "attention" blobs (red-hot core fading through
- *  yellow/teal to transparent) onto a canvas context using additive blending. */
 function paintAttentionBlobs(ctx, blobs, alphaMul) {
   ctx.save();
   ctx.globalCompositeOperation = 'lighter';
   ctx.globalAlpha = alphaMul;
   blobs.forEach(b => {
     const grad = ctx.createRadialGradient(b.cx, b.cy, 0, b.cx, b.cy, b.r);
-    grad.addColorStop(0, `rgba(255,60,40,${b.strength})`);
-    grad.addColorStop(0.35, `rgba(255,180,30,${b.strength * 0.75})`);
-    grad.addColorStop(0.7, `rgba(60,200,180,${b.strength * 0.4})`);
+    grad.addColorStop(0, 'rgba(255,60,40,' + b.strength + ')');
+    grad.addColorStop(0.35, 'rgba(255,180,30,' + (b.strength * 0.75) + ')');
+    grad.addColorStop(0.7, 'rgba(60,200,180,' + (b.strength * 0.4) + ')');
     grad.addColorStop(1, 'rgba(20,80,180,0)');
     ctx.fillStyle = grad;
     ctx.beginPath();
@@ -1508,8 +1434,6 @@ function paintAttentionBlobs(ctx, blobs, alphaMul) {
   ctx.restore();
 }
 
-/** Builds a synthetic heatmap + an overlay-on-MRI version from the uploaded
- *  image. Returns { heatmapUrl, overlayUrl } as PNG data URLs. */
 async function generateSyntheticHeatmap(imageDataUrl, opts) {
   const { seed, isTumor, confidence } = opts;
   const img = await loadImageEl(imageDataUrl);
@@ -1521,10 +1445,6 @@ async function generateSyntheticHeatmap(imageDataUrl, opts) {
   baseCanvas.width = W; baseCanvas.height = H;
   baseCanvas.getContext('2d').drawImage(img, 0, 0, W, H);
 
-  // 1-2 blobs biased toward the central ~60% of the frame (roughly where
-  // brain tissue sits in a typical cropped MRI slice). Tumor predictions
-  // get a tighter, hotter blob scaled by confidence; non-tumor predictions
-  // get a broader, low-intensity map with no strong focal point.
   const blobCount = isTumor ? (1 + Math.floor(rand() * 2)) : 1;
   const blobs = [];
   for (let i = 0; i < blobCount; i++) {
@@ -1555,12 +1475,6 @@ async function generateSyntheticHeatmap(imageDataUrl, opts) {
   };
 }
 
-/** For a REAL backend that returns a single gradcam_url (a raw heatmap
- *  image, not yet blended): composite it onto the original MRI ourselves
- *  so the "Overlay" tile is genuinely distinct from the "AI Attention Map"
- *  tile, instead of the old code's behavior of showing the same image
- *  in both. Falls back to the caller catching a CORS/taint error if the
- *  backend doesn't serve permissive CORS headers on the image. */
 async function compositeHeatmapOverOriginal(originalUrl, heatmapUrl) {
   const [origImg, heatImg] = await Promise.all([loadImageEl(originalUrl), loadImageEl(heatmapUrl)]);
   const W = origImg.naturalWidth || 512, H = origImg.naturalHeight || 512;
@@ -1577,7 +1491,7 @@ async function compositeHeatmapOverOriginal(originalUrl, heatmapUrl) {
 }
 
 /* ============================================================
-   7. RESULT RENDERING
+   8. RESULT RENDERING
 ============================================================ */
 function handleAnalyzeClick() {
   if (!state.selectedFile) { showToast('Please select an MRI image first.', true); return; }
@@ -1617,7 +1531,7 @@ async function runAnalysis() {
     if (stepIdx > 0) steps[stepIdx - 1].classList.replace('active', 'done');
     if (stepIdx < steps.length) {
       steps[stepIdx].classList.add('active');
-      fill.style.width = `${((stepIdx + 1) / steps.length) * 92}%`;
+      fill.style.width = (((stepIdx + 1) / steps.length) * 92) + '%';
       stepIdx++;
     }
   }, 650);
@@ -1630,7 +1544,7 @@ async function runAnalysis() {
     } else {
       const [apiResult] = await Promise.all([
         analyzeMRI(state.selectedFile, state.lastPatientData),
-        new Promise(r => setTimeout(r, 1400)) // keep the scan animation legible
+        new Promise(r => setTimeout(r, 1400))
       ]);
       data = apiResult;
     }
@@ -1655,7 +1569,7 @@ function handleAnalysisError(err) {
   if (msg === 'NETWORK') {
     showToast('Unable to connect to the AI server. Please check that the backend is running.', true);
   } else if (msg.startsWith('SERVER_')) {
-    showToast(`The server returned an error (${msg.replace('SERVER_', 'status ')}). Please try again.`, true);
+    showToast('The server returned an error (' + msg.replace('SERVER_', 'status ') + '). Please try again.', true);
   } else if (msg === 'INVALID_JSON') {
     showToast('The server sent an unexpected response. Please try again later.', true);
   } else {
@@ -1674,29 +1588,27 @@ async function renderResult(data) {
   const emoji = data.priority_emoji || (priority === 'HIGH' ? '🔴' : priority === 'LOW' ? '🟢' : '🟡');
 
   document.getElementById('resultPrediction').textContent = prediction;
-  document.getElementById('confNum').textContent = `${confidence.toFixed(1)}%`;
+  document.getElementById('confNum').textContent = confidence.toFixed(1) + '%';
   const ring = document.getElementById('confRingFill');
   const circumference = 2 * Math.PI * 27;
-  ring.style.strokeDasharray = `${circumference}`;
-  ring.style.strokeDashoffset = `${circumference}`;
+  ring.style.strokeDasharray = circumference + '';
+  ring.style.strokeDashoffset = circumference + '';
   requestAnimationFrame(() => {
     ring.style.transition = 'stroke-dashoffset 1s cubic-bezier(.22,.61,.36,1)';
-    ring.style.strokeDashoffset = `${circumference - (confidence / 100) * circumference}`;
+    ring.style.strokeDashoffset = (circumference - (confidence / 100) * circumference) + '';
   });
 
   const badge = document.getElementById('priorityBadge');
   badge.className = 'priority-badge priority-' + (['HIGH','MEDIUM','LOW'].includes(priority) ? priority : 'MEDIUM');
-  badge.textContent = `${emoji} ${priority}`;
+  badge.textContent = emoji + ' ' + priority;
 
   document.getElementById('recommendationText').textContent = data.recommendation || '';
   document.getElementById('doctorRecoText').textContent =
     (isDoctor ? 'AI-generated case prioritization: ' : '') + (data.recommendation || 'No recommendation returned.');
 
-  // Explanation copy
   document.getElementById('explainText').textContent =
-    `The AI model identified visual patterns that are more consistent with ${prediction} than the other categories it was trained to recognize.`;
+    'The AI model identified visual patterns that are more consistent with ' + prediction + ' than the other categories it was trained to recognize.';
 
-  // Probability bars
   const probs = data.class_probabilities || {};
   const entries = Object.entries(probs).sort((a, b) => b[1] - a[1]);
   const probList = document.getElementById('probList');
@@ -1709,28 +1621,25 @@ async function renderResult(data) {
       <div class="prob-track"><div class="prob-fill ${i === 0 ? 'top' : ''}" style="width:0%"></div></div>`;
     probList.appendChild(row);
     requestAnimationFrame(() => {
-      setTimeout(() => { row.querySelector('.prob-fill').style.width = `${pct}%`; }, 60 * i);
+      setTimeout(() => { row.querySelector('.prob-fill').style.width = pct + '%'; }, 60 * i);
     });
   });
   if (entries.length === 0) {
     probList.innerHTML = '<p style="color:var(--mist);font-size:.86rem;">No class probability data returned by the server.</p>';
   }
 
-  // Grad-CAM images. Real backend heatmap → composite it onto the MRI
-  // ourselves (so heatmap/overlay are distinct). No backend heatmap
-  // (demo mode, or gradcam_url missing) → synthesize one client-side.
   const original = state.previewDataUrl;
   let gradcamSrc = original;
   let overlaySrc = original;
   let isSynthetic = false;
 
   if (data.gradcam_url) {
-    const full = data.gradcam_url.startsWith('http') ? data.gradcam_url : `${API_BASE_URL}${data.gradcam_url}`;
+    const full = data.gradcam_url.startsWith('http') ? data.gradcam_url : API_BASE_URL + data.gradcam_url;
     gradcamSrc = full;
     try {
       overlaySrc = await compositeHeatmapOverOriginal(original, full);
     } catch (e) {
-      overlaySrc = full; // CORS-tainted canvas or load failure — fall back to old behavior
+      overlaySrc = full;
     }
   } else if (original) {
     try {
@@ -1743,7 +1652,7 @@ async function renderResult(data) {
       overlaySrc = synthetic.overlayUrl;
       isSynthetic = true;
     } catch (e) {
-      // canvas generation failed — tiles just fall back to the plain MRI
+      // fallback to plain MRI
     }
   }
 
@@ -1764,7 +1673,7 @@ async function renderResult(data) {
   results.classList.add('show');
   results.scrollIntoView({ behavior: 'smooth', block: 'start' });
 
-  await persistCase(data).catch(() => {}); // errors already surfaced via toast inside persistCase/upsertCase
+  await persistCase(data).catch(() => {});
 }
 
 function escapeHtml(str) {
@@ -1774,9 +1683,8 @@ function escapeHtml(str) {
 }
 
 /* ============================================================
-   8. REPORT GENERATION
+   9. REPORT GENERATION
 ============================================================ */
-/** Renders a stored CASE object into the report section. */
 function generateReportFromCase(c) {
   exitReportEditMode(false);
   state.reportCaseId = c.id;
@@ -1792,7 +1700,7 @@ function generateReportFromCase(c) {
 
   document.getElementById('repPrediction').textContent = c.prediction || '—';
   document.getElementById('repConfidence').textContent = (c.confidence != null ? Number(c.confidence).toFixed(2) + '%' : '—');
-  document.getElementById('repPriority').textContent = `${c.priorityEmoji || ''} ${c.priority || '—'}`;
+  document.getElementById('repPriority').textContent = (c.priorityEmoji || '') + ' ' + (c.priority || '—');
   document.getElementById('repMode').textContent = c.mode === 'doctor' ? 'Doctor / Clinical Review' : 'Patient';
 
   const repProbList = document.getElementById('repProbList');
@@ -1801,7 +1709,7 @@ function generateReportFromCase(c) {
   Object.entries(probs).sort((a, b) => b[1] - a[1]).forEach(([name, pct]) => {
     const row = document.createElement('div');
     row.className = 'report-field';
-    row.innerHTML = `<span class="k">${escapeHtml(name)}</span><span class="v">${Number(pct).toFixed(2)}%</span>`;
+    row.innerHTML = '<span class="k">' + escapeHtml(name) + '</span><span class="v">' + Number(pct).toFixed(2) + '%</span>';
     repProbList.appendChild(row);
   });
 
@@ -1817,11 +1725,9 @@ function generateReportFromCase(c) {
   document.getElementById('repDoctorNameInput').value = c.doctorName || '';
   document.getElementById('repReviewDate').textContent = c.reviewedAt ? new Date(c.reviewedAt).toLocaleDateString() : '—';
 
-  // Edit button only makes sense once a case actually exists in storage and we're in doctor mode.
   document.getElementById('editReportBtn').classList.toggle('hidden', state.mode !== 'doctor');
 }
 
-/** Opens the report for the case that was just analyzed (called from the live results view). */
 function showReport() {
   if (!state.lastCaseId) return;
   const c = findCaseById(state.lastCaseId);
@@ -1831,7 +1737,6 @@ function showReport() {
   document.getElementById('reportSection').scrollIntoView({ behavior: 'smooth' });
 }
 
-/** Opens the report for an arbitrary stored case (from Pending Queue / History / My Reports). */
 function openCaseReport(caseId, opts) {
   const c = findCaseById(caseId);
   if (!c) { showToast('That report could not be found.', true); return; }
@@ -1877,12 +1782,11 @@ async function saveReportEdits() {
   generateReportFromCase(updated);
   exitReportEditMode();
   renderDoctorDashboard();
-  renderPatientReports();
   showToast('Report updated.', false);
 }
 
 /* ============================================================
-   9. TOAST / ERROR UI
+   10. TOAST / ERROR UI
 ============================================================ */
 let toastTimer = null;
 function showToast(message, isError) {
@@ -1895,7 +1799,7 @@ function showToast(message, isError) {
 }
 
 /* ============================================================
-   10. INIT
+   11. INIT
 ============================================================ */
 document.addEventListener('DOMContentLoaded', () => {
   setMode('patient');
@@ -1905,18 +1809,19 @@ document.addEventListener('DOMContentLoaded', () => {
 });
 
 /* ============================================================
-   11. EXPOSE HANDLERS TO WINDOW
-   This script runs as a module (needed for the Supabase `import`
-   statements above), so top-level functions are module-scoped by
-   default — inline HTML attributes like onclick="setMode('doctor')"
-   only ever look up names on `window`. Re-attach every function
-   referenced from an inline handler (static markup or dynamically
-   generated row HTML) so those attributes keep working.
+   12. EXPOSE HANDLERS TO WINDOW
 ============================================================ */
 Object.assign(window, {
-  setMode, scrollToUpload, handleAnalyzeClick, resetUpload, onDemoToggle,
-  showReport, renderPatientReports, markReviewed, openCaseReport,
-  enterReportEditMode, saveReportEdits
+  setMode,
+  scrollToUpload,
+  handleAnalyzeClick,
+  resetUpload,
+  onDemoToggle,
+  showReport,
+  markReviewed,
+  openCaseReport,
+  enterReportEditMode,
+  saveReportEdits
 });
 
 </script>
