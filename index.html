@@ -91,6 +91,20 @@ img{max-width:100%;display:block;}
 .brand-tag{font-family:var(--font-mono);font-size:.66rem;letter-spacing:.09em;text-transform:uppercase;color:var(--mist);display:block;margin-top:-2px;}
 .brand-text{display:flex;flex-direction:column;line-height:1.1;}
 
+.sync-status{
+  display:flex;align-items:center;gap:6px;margin-left:6px;padding:4px 10px 4px 8px;
+  border-radius:999px;font-family:var(--font-mono);font-size:.68rem;font-weight:600;
+  letter-spacing:.03em;text-transform:uppercase;border:1px solid var(--border);background:var(--glass-strong);
+}
+.sync-dot{width:7px;height:7px;border-radius:50%;flex-shrink:0;}
+.sync-status.sync-live{color:var(--low);border-color:#bfe9d4;}
+.sync-status.sync-live .sync-dot{background:var(--low);animation:pulse-dot 2.2s infinite;}
+.sync-status.sync-connecting{color:var(--medium);border-color:#f0dfab;}
+.sync-status.sync-connecting .sync-dot{background:var(--medium);animation:pulse-dot 1s infinite;}
+.sync-status.sync-offline{color:var(--high);border-color:#f3c1bd;cursor:pointer;}
+.sync-status.sync-offline .sync-dot{background:var(--high);}
+@media(max-width:760px){.sync-status .sync-label-text{display:none;}}
+
 .nav-links{display:flex;gap:4px;list-style:none;margin:0;padding:0;}
 .nav-links a{
   padding:9px 14px;border-radius:999px;font-size:.92rem;font-weight:600;color:var(--ink-soft);
@@ -477,6 +491,9 @@ footer .scan-rule{max-width:300px;margin:0 auto 20px;}
         <path d="M13 19h4l2-5 3 10 2-5h4" stroke="#5f89ea" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
       </svg>
       <span class="brand-text">MEDI-SCAN AI<span class="brand-tag">Explainable Decision Support</span></span>
+      <span id="syncStatus" class="sync-status sync-connecting" title="Connecting to live sync…">
+        <span class="sync-dot"></span><span id="syncStatusLabel" class="sync-label-text">Connecting…</span>
+      </span>
     </div>
 
     <nav aria-label="Primary">
@@ -993,15 +1010,59 @@ async function fetchAllCases() {
   renderPatientReports();
 }
 
+function setSyncStatus(mode, label) {
+  const el = document.getElementById('syncStatus');
+  const labelEl = document.getElementById('syncStatusLabel');
+  if (!el || !labelEl) return;
+  el.classList.remove('sync-live', 'sync-connecting', 'sync-offline');
+  el.classList.add('sync-' + mode);
+  el.title = mode === 'live'
+    ? 'Live sync connected — updates from other devices appear automatically.'
+    : mode === 'offline'
+      ? 'Live sync disconnected. Click to retry — you may be missing updates from other devices.'
+      : 'Connecting to live sync…';
+  labelEl.textContent = label;
+}
+
+let realtimeChannel = null;
+let reconnectAttempt = 0;
+let reconnectTimer = null;
+
 function startCasesSync() {
   fetchAllCases();
-  supabase
-    .channel('cases-changes')
+
+  if (realtimeChannel) {
+    supabase.removeChannel(realtimeChannel);
+    realtimeChannel = null;
+  }
+  clearTimeout(reconnectTimer);
+  setSyncStatus('connecting', 'Connecting…');
+
+  realtimeChannel = supabase
+    .channel('cases-changes-' + Date.now()) // unique name avoids stale-channel reuse on reconnect
     .on('postgres_changes', { event: '*', schema: 'public', table: CASES_TABLE }, () => {
       fetchAllCases();
     })
-    .subscribe();
+    .subscribe((status, err) => {
+      if (status === 'SUBSCRIBED') {
+        reconnectAttempt = 0;
+        setSyncStatus('live', 'Live');
+      } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+        console.error('Supabase Realtime subscription problem:', status, err);
+        setSyncStatus('offline', 'Offline — click to retry');
+        scheduleReconnect();
+      }
+    });
 }
+
+function scheduleReconnect() {
+  clearTimeout(reconnectTimer);
+  reconnectAttempt++;
+  const delayMs = Math.min(30000, 1000 * Math.pow(2, reconnectAttempt)); // capped exponential backoff
+  reconnectTimer = setTimeout(startCasesSync, delayMs);
+}
+
+window.addEventListener('online', () => { reconnectAttempt = 0; startCasesSync(); });
 
 function getCases() { return casesCache; }
 function newCaseId() { return 'C' + Date.now().toString(36).toUpperCase() + Math.floor(Math.random() * 900 + 100); }
@@ -1839,6 +1900,8 @@ function showToast(message, isError) {
 document.addEventListener('DOMContentLoaded', () => {
   setMode('patient');
   startCasesSync();
+  const pill = document.getElementById('syncStatus');
+  if (pill) pill.addEventListener('click', () => { reconnectAttempt = 0; startCasesSync(); });
 });
 
 /* ============================================================
